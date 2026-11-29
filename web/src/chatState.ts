@@ -1,5 +1,5 @@
 // Chat state and the reducer that applies server frames and user actions to it.
-import type { Course, Renders, ServerMessage } from "./protocol";
+import type { Course, QueueStatus, Renders, ServerMessage } from "./protocol";
 
 export type ChatMessage =
   | { id: number; role: "user"; text: string }
@@ -13,6 +13,8 @@ export type Stream = { text: string; status: string };
 export type ChatState = {
   connected: boolean;
   badge: string;
+  connectionError: string;
+  queue: QueueStatus | null;
   pending: boolean;
   messages: ChatMessage[];
   stream: Stream | null;
@@ -25,6 +27,8 @@ export type ChatState = {
 export const initialState: ChatState = {
   connected: false,
   badge: "verifying…",
+  connectionError: "",
+  queue: null,
   pending: false,
   messages: [],
   stream: null,
@@ -37,7 +41,8 @@ export const initialState: ChatState = {
 export type Action =
   | { kind: "server"; msg: ServerMessage }
   | { kind: "badge"; text: string }
-  | { kind: "closed" }
+  | { kind: "closed"; error: string }
+  | { kind: "retry" }
   | { kind: "send"; text: string }
   | { kind: "escalate"; messageId: number }
   | { kind: "newChat" };
@@ -73,9 +78,12 @@ function withStream(state: ChatState, update: (s: Stream) => Stream): ChatState 
 }
 
 function applyServer(state: ChatState, msg: ServerMessage): ChatState {
+  if ("status" in msg && msg.status === "queued" && "position" in msg) {
+    return { ...state, queue: msg, badge: "in queue" };
+  }
   if ("status" in msg && msg.status === "verified") {
     // The server starts a fresh conversation for every connection
-    const next = { ...state, connected: true, badge: "connected" };
+    const next = { ...state, connected: true, queue: null, badge: "connected" };
     return state.messages.length ? push(next, { role: "note", text: "Reconnected · earlier messages are no longer in context" }) : next;
   }
   if ("status" in msg && msg.status === "reset") return state;
@@ -117,12 +125,16 @@ export function reducer(state: ChatState, action: Action): ChatState {
       return applyServer(state, action.msg);
     case "badge":
       return { ...state, badge: action.text };
+    case "retry":
+      return { ...state, connectionError: "", queue: null, badge: "verifying…" };
     case "closed":
       // A reply cut off by the disconnect is dropped; courses reload after the next verification
       return {
         ...state,
         connected: false,
         badge: "disconnected",
+        connectionError: action.error,
+        queue: null,
         pending: false,
         stream: null,
         courses: [],

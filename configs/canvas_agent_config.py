@@ -85,7 +85,7 @@ canvas_student_agent_config = dict(
     stream_outputs=True,     # Stream model output so the CLI / web UI can render the answer as it is generated
     max_history_turns=10,    # Multi-turn memory: earlier exchanges kept in context per conversation
     # Each question is routed once, before the agent starts, to a tier by difficulty (src/agent/routing.py).
-    # If an answer struggled, the user is offered a retry one tier up; nothing escalates on its own.
+    # If a run hits max_steps, the user is offered a retry one tier up; nothing escalates on its own.
     routing=dict(
         tiers={"simple": "gpt-5-nano", "standard": "gpt-6-luna", "hard": "gpt-5.4-mini"},
         classifier_model_id="gpt-5-nano",

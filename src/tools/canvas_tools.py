@@ -36,19 +36,13 @@ class CanvasAPIBase(AsyncTool):
     def __init__(self, account: Optional[CanvasAccount] = None):
         super().__init__()
         self._account = account
-        if account is None and not os.environ.get("CANVAS_ACCESS_TOKEN"):
-            raise ValueError("CANVAS_ACCESS_TOKEN environment variable not found")
 
     @property
     def account(self) -> CanvasAccount:
         # No bound account: read on every request, never stored (sandbox mode swaps the URL and token at start)
         if self._account is not None:
             return self._account
-        return CanvasAccount(
-            key=DEFAULT_ACCOUNT_KEY,
-            url=os.environ.get("CANVAS_URL", ""),
-            token=os.environ.get("CANVAS_ACCESS_TOKEN", ""),
-        )
+        return CanvasAccount.from_env()
 
     @property
     def headers(self) -> dict:

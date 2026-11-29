@@ -65,7 +65,7 @@ def _link_secret(root: Path) -> bytes:
     return path.read_text().strip().encode()
 
 
-async def start(log: Callable[[str], None] = print) -> str | None:
+async def start(log: Callable[[str], None] = print, *, allow_capture: bool = True) -> str | None:
     """In sandbox mode: capture Canvas first if needed, start the local server, then switch this process to
     simulated credentials (local URL + a token only the local server accepts).
 
@@ -83,6 +83,8 @@ async def start(log: Callable[[str], None] = print) -> str | None:
 
     store = SandboxStore(sandbox_dir())
     if os.getenv("CANVAS_SANDBOX_REFRESH", "no").strip().lower() in _TRUE or not store.is_complete():
+        if not allow_capture:
+            raise RuntimeError("Demo mode requires a complete Canvas sandbox with refresh disabled.")
         # The capture is the only step that uses the real Canvas URL and access token
         real_url, real_token = os.environ.get("CANVAS_URL"), os.environ.get("CANVAS_ACCESS_TOKEN")
         if not real_url or not real_token or real_token.startswith("sandbox-"):

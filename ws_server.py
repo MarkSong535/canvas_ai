@@ -7,20 +7,23 @@ from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass
 import json
+from math import ceil
 import os
 import ssl
-import time
 import weakref
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import aiohttp
 from dotenv import load_dotenv
+from websockets.exceptions import ConnectionClosed
+from websockets.protocol import State
 from websockets.server import WebSocketServerProtocol, serve
 
 import file_index_downloader
 from configs.canvas_agent_config import agent_config, build_tools
 from src import canvas_sandbox
-from src.canvas_account import CanvasAccount
+from src.canvas_account import DEMO_ACCOUNT_KEY, CanvasAccount, CanvasSignInError
+from src.canvas_oauth import CanvasOAuth
 from src.agent.routing import ConversationRouting, build_router
 from src.agent.stream_events import escalate_events, stream_agent_events
 from src.utils import latex_svg
@@ -53,6 +56,8 @@ def _parse_session_duration(raw: Optional[str]) -> int:
 
 
 SESSION_DURATION_MINUTES = _parse_session_duration(os.getenv("SESSION_DURATION"))
+ACCOUNT_MODE = os.getenv("CANVAS_ACCOUNT_MODE", "shared").strip().lower()
+canvas_oauth: CanvasOAuth | None = None
 
 
 def _parse_max_conversations(raw: Optional[str]) -> int:
@@ -64,7 +69,52 @@ def _parse_max_conversations(raw: Optional[str]) -> int:
 
 
 MAX_CONVERSATIONS = _parse_max_conversations(os.getenv("MAX_CONVERSATIONS"))
-_open_conversations = 0
+_active_chats: dict[WebSocketServerProtocol, float] = {}
+_waiting_chats: dict[WebSocketServerProtocol, asyncio.Event] = {}
+
+
+def _notify_waiting_chats() -> None:
+    for changed in _waiting_chats.values():
+        changed.set()
+
+
+async def wait_for_chat_slot(websocket: WebSocketServerProtocol, closed: asyncio.Task[None]) -> float | None:
+    """Reserve a slot in arrival order and return its deadline, or leave when the socket closes."""
+    capacity = 1 if ACCOUNT_MODE == "demo" else MAX_CONVERSATIONS
+    session_seconds = SESSION_DURATION_MINUTES * 60
+    clock = asyncio.get_running_loop().time
+    changed = _waiting_chats[websocket] = asyncio.Event()
+    previous = None
+    try:
+        while websocket.state is State.OPEN and not closed.done():
+            changed.clear()
+            now = clock()
+            if next(iter(_waiting_chats)) is websocket and len(_active_chats) < capacity:
+                # No awaits between taking the queue head and assigning its slot.
+                del _waiting_chats[websocket]
+                _active_chats[websocket] = deadline = now + session_seconds
+                _notify_waiting_chats()
+                return deadline
+
+            position = list(_waiting_chats).index(websocket) + 1
+            active_remaining = sum(max(0, deadline - now) for deadline in _active_chats.values())
+            eta = ceil((active_remaining + (position - 1) * session_seconds) / capacity)
+            update = (position, eta)
+            if update != previous:
+                await websocket.send(json.dumps({"status": "queued", "position": position, "eta_seconds": eta}))
+                previous = update
+
+            change = asyncio.create_task(changed.wait())
+            try:
+                await asyncio.wait({change, closed}, timeout=1, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                change.cancel()
+                with suppress(asyncio.CancelledError):
+                    await change
+    finally:
+        if _waiting_chats.pop(websocket, None) is not None:
+            _notify_waiting_chats()
+    return None
 
 
 def _parse_max_concurrent_requests(raw: Optional[str]) -> Optional[int]:
@@ -83,15 +133,15 @@ MAX_CONCURRENT_REQUESTS = _parse_max_concurrent_requests(os.getenv("MAX_CONCURRE
 _request_slots: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = weakref.WeakKeyDictionary()
 
 
-async def _run_request(work: Awaitable[Dict[str, Any]]) -> Dict[str, Any]:
+async def _run_request(work: Callable[[], Awaitable[Dict[str, Any]]]) -> Dict[str, Any]:
     """Run one request once a slot is free (immediately when MAX_CONCURRENT_REQUESTS is unset)."""
     if MAX_CONCURRENT_REQUESTS is None:
-        return await work
+        return await work()
     slots = _request_slots.get(asyncio.get_running_loop())
     if slots is None:
         slots = _request_slots[asyncio.get_running_loop()] = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
     async with slots:
-        return await work
+        return await work()
 
 
 @dataclass
@@ -139,23 +189,22 @@ def build_agent(account: CanvasAccount) -> Any:
 
 
 async def resolve_account(verification: Dict[str, Any]) -> CanvasAccount:
-    """The Canvas account a verified connection acts as.
-
-    Turnstile proves a human is present but carries no student identity, so every connection uses the shared
-    account from the environment. Real per-student sign-in replaces this: identify the student from
-    `verification` (the connection's first message) and return their own authorized account.
-    """
-    return CanvasAccount.from_env()
+    """Bind a verified socket to the account chosen by the server's account mode."""
+    if ACCOUNT_MODE == "personal":
+        if canvas_oauth is None:
+            raise RuntimeError("Canvas OAuth is unavailable.")
+        return canvas_oauth.take_ticket(verification.get("canvas_ticket"))
+    account = CanvasAccount.from_env()
+    if ACCOUNT_MODE == "demo":
+        if account.base_url != canvas_sandbox.active_url():
+            raise RuntimeError("The demo sandbox is unavailable.")
+        return CanvasAccount(key=DEMO_ACCOUNT_KEY, url=account.url, token=account.token)
+    return account
 
 
 # Seams the server uses to admit a connection; tests replace them with fakes
 AGENT_FACTORY: Callable[[CanvasAccount], Any] = build_agent
 ACCOUNT_RESOLVER: Callable[[Dict[str, Any]], Awaitable[CanvasAccount]] = resolve_account
-
-
-async def start_conversation(verification: Dict[str, Any]) -> Conversation:
-    account = await ACCOUNT_RESOLVER(verification)
-    return Conversation(account=account, agent=AGENT_FACTORY(account))
 
 
 async def handle_agent_query(conversation: Conversation, message: Dict[str, Any], send: SendFn) -> Dict[str, Any]:
@@ -190,7 +239,7 @@ async def _stream_answer(events, send: SendFn) -> Dict[str, Any]:
              "renders": await latex_svg.render_answer(answer)}
     if "tier" in final:
         frame["tier"] = final["tier"]
-    # Only the user decides whether a struggling answer is retried with a stronger model ({"type": "escalate"})
+    # Only the user decides whether an answer that hit the step limit is retried with a stronger model ({"type": "escalate"})
     frame["can_escalate"] = bool(final.get("can_escalate"))
     return frame
 
@@ -368,84 +417,95 @@ async def authenticate_websocket(websocket: WebSocketServerProtocol) -> Optional
             and payload.get("type") == "verify"
             and await verify_turnstile_token(payload.get("token"))
         )
+    except ConnectionClosed:
+        return None
     except (asyncio.TimeoutError, ValueError, TypeError):
         verified = False
     if not verified:
-        await websocket.send(json.dumps({"status": "verification_error", "error": "Verification failed. Please refresh verification and try again."}))
-        await websocket.close(1008, "Verification required")
+        with suppress(ConnectionClosed):
+            await websocket.send(json.dumps({"status": "verification_error", "error": "Verification failed. Please try again."}))
+            await websocket.close(1008, "Verification required")
         return None
     return payload
 
 
 async def websocket_handler(websocket: WebSocketServerProtocol) -> None:
     """Handle one WebSocket connection: one conversation, its messages processed strictly in order."""
-    global _open_conversations
-
     verification = await authenticate_websocket(websocket)
     if verification is None:
         return
 
-    # Admission: no awaits between the check and the increment, so the count can't be overshot
-    if _open_conversations >= MAX_CONVERSATIONS:
-        await websocket.send(json.dumps({"error": "Server is at capacity. Please try again shortly."}))
-        await websocket.close(1013, "Server at capacity")
-        return
-    _open_conversations += 1
-
-    closed = asyncio.ensure_future(websocket.wait_closed())
+    closed = asyncio.create_task(websocket.wait_closed())
     try:
         try:
-            conversation = await start_conversation(verification)
-        except Exception as exc:  # noqa: BLE001 - e.g. missing Canvas or model configuration
-            await websocket.send(json.dumps({"error": str(exc)}))
-            await websocket.close(1011, "Agent unavailable")
+            # Redeem a personal account's one-use ticket before the potentially long queue wait.
+            account = await ACCOUNT_RESOLVER(verification)
+        except CanvasSignInError as exc:
+            await websocket.send(json.dumps({"status": "sign_in_error", "error": str(exc)}))
+            await websocket.close(1008, "Canvas sign-in failed")
             return
-
-        async def send(frame: Dict[str, Any]) -> None:
-            await websocket.send(json.dumps(frame))
-
-        session_start_time = time.time()
-        session_duration_seconds = SESSION_DURATION_MINUTES * 60
-        await send({"status": "verified"})
-        async for raw_message in websocket:
-            # Check if session duration has been exceeded
-            elapsed_time = time.time() - session_start_time
-            if elapsed_time > session_duration_seconds:
-                await websocket.send(json.dumps({
-                    "error": f"Session duration limit ({SESSION_DURATION_MINUTES} minutes) exceeded. Connection will be closed."
-                }))
-                await websocket.close(1000, "Session duration limit exceeded")
-                break
-
-            try:
-                payload = json.loads(raw_message)
-            except json.JSONDecodeError:
-                await websocket.send(json.dumps({"error": "Invalid JSON payload."}))
-                continue
-
-            # One message at a time: the next isn't read until this one is answered. If the client leaves
-            # mid-answer, the work it owns (agent run, download job) is cancelled rather than left running.
-            work = asyncio.ensure_future(_run_request(handle_message(conversation, payload, send)))
-            await asyncio.wait({work, closed}, return_when=asyncio.FIRST_COMPLETED)
-            if not work.done():
-                work.cancel()
-                with suppress(asyncio.CancelledError, Exception):
-                    await work
-                break
-            try:
-                response = work.result()
-            except Exception as exc:
-                conversation.pending_courses = None
-                response = {"error": str(exc)}
-
-            await websocket.send(json.dumps(response))
+        except Exception:
+            await websocket.send(json.dumps({"status": "connection_error", "error": "Canvas AI could not start a chat. Try again shortly."}))
+            await websocket.close(1011, "Canvas account unavailable")
+            return
+        deadline = await wait_for_chat_slot(websocket, closed)
+        if deadline is not None:
+            await serve_conversation(websocket, account, closed, deadline)
+    except ConnectionClosed:
+        pass
     finally:
         closed.cancel()
-        _open_conversations -= 1
+        if _active_chats.pop(websocket, None) is not None:
+            _notify_waiting_chats()
+
+
+async def serve_conversation(websocket: WebSocketServerProtocol, account: CanvasAccount,
+                             closed: asyncio.Task[None], deadline: float) -> None:
+    async def send(frame: Dict[str, Any]) -> None:
+        await websocket.send(json.dumps(frame))
+
+    try:
+        conversation = Conversation(account=account, agent=AGENT_FACTORY(account))
+    except Exception:  # noqa: BLE001 - avoid exposing model configuration or credentials to the browser
+        await send({"status": "connection_error", "error": "Canvas AI could not start a chat. Try again shortly."})
+        await websocket.close(1011, "Agent unavailable")
+        return
+
+    await send({"status": "verified"})
+    try:
+        async with asyncio.timeout_at(deadline):
+            async for raw_message in websocket:
+                try:
+                    payload = json.loads(raw_message)
+                    if not isinstance(payload, dict):
+                        raise ValueError("Expected a JSON object")
+                except ValueError:
+                    await send({"error": "Invalid JSON payload."})
+                    continue
+
+                work = asyncio.create_task(_run_request(lambda: handle_message(conversation, payload, send)))
+                try:
+                    await asyncio.wait({work, closed}, return_when=asyncio.FIRST_COMPLETED)
+                    if closed.done():
+                        return
+                    try:
+                        response = work.result()
+                    except Exception:
+                        conversation.pending_courses = None
+                        response = {"error": "Canvas AI could not complete this request. Try again shortly."}
+                    await send(response)
+                finally:
+                    work.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await work
+    except TimeoutError:
+        await send({"status": "session_expired", "error": "Your chat session ended. Start a new session to continue."})
+        await websocket.close(1000, "Session duration limit exceeded")
 
 
 async def run_server(host: str = "0.0.0.0", port: int = 8765) -> None:
     """Start the WebSocket server."""
+    global canvas_oauth
     ssl_context: Optional[ssl.SSLContext] = None
     if WSS_ENABLED:
         if not WSS_CERTFILE or not WSS_KEYFILE:
@@ -453,8 +513,20 @@ async def run_server(host: str = "0.0.0.0", port: int = 8765) -> None:
         ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ssl_context.load_cert_chain(certfile=WSS_CERTFILE, keyfile=WSS_KEYFILE)
 
-    # CANVAS_SANDBOX=yes: capture Canvas first if needed, then answer every Canvas call locally
-    await canvas_sandbox.start()
+    origins = [origin.strip() for origin in os.getenv("CANVAS_WS_ORIGINS", "https://markso.ng").split(",")
+               if origin.strip()]
+    canvas_oauth = None
+    if ACCOUNT_MODE == "demo":
+        if not await canvas_sandbox.start(allow_capture=False):
+            raise RuntimeError("Demo account mode requires CANVAS_SANDBOX=yes.")
+    elif ACCOUNT_MODE == "personal":
+        if canvas_sandbox.enabled():
+            raise RuntimeError("Personal account mode requires CANVAS_SANDBOX=no.")
+        canvas_oauth = CanvasOAuth(origins)
+    elif ACCOUNT_MODE == "shared":
+        await canvas_sandbox.start()
+    else:
+        raise RuntimeError("CANVAS_ACCOUNT_MODE must be demo, personal, or shared.")
 
     async with serve(
         websocket_handler,
@@ -462,7 +534,8 @@ async def run_server(host: str = "0.0.0.0", port: int = 8765) -> None:
         port,
         logger=None,
         ssl=ssl_context,
-        origins=["https://markso.ng"],
+        origins=origins,
+        process_request=canvas_oauth.process_request if canvas_oauth else None,
     ):
         await asyncio.Future()
 

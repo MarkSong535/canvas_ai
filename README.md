@@ -65,6 +65,7 @@ CANVAS_URL=https://instituation.instructure.com/
 CANVAS_ACCESS_TOKEN=your_canvas_access_token_here
 
 # WebSocket Server Config (Cloudflare Turnstile)
+CANVAS_WS_ORIGINS=https://markso.ng
 TURNSTILE_SECRET=your_turnstile_secret_key_here
 TURNSTILE_HOSTNAMES=markso.ng
 TURNSTILE_ACTION=canvas_ws
@@ -162,10 +163,11 @@ python ws_server.py
 
 Connection flow:
 
-1. The page opens a WebSocket from `https://markso.ng` (other origins are refused at the handshake)
+1. After the visitor completes Turnstile, the page opens a WebSocket from an allowed origin in `CANVAS_WS_ORIGINS` (defaults to `https://markso.ng`). The connection starts with the standard HTTP `GET /` WebSocket upgrade.
 2. Its first frame, within 15 seconds, is `{ "type": "verify", "token": "<Turnstile token>" }`; the server checks the token with Cloudflare (`TURNSTILE_*` settings)
-3. Server replies `{ "status": "verified" }`. Each connection is its own conversation (own agent, history and download state), and it closes after `SESSION_DURATION` minutes. Up to `MAX_CONVERSATIONS` connections may be open at once; `MAX_CONCURRENT_REQUESTS` caps how many of their requests run at the same time (the rest wait). Messages within one connection are handled in order, and closing it cancels its work in progress
-4. Subsequent messages can be:
+3. When the chat slots are full, the server keeps the verified socket open and sends updates such as `{ "status": "queued", "position": 1, "eta_seconds": 93 }`. Position 1 is next. Estimated wait is the total time remaining for active chats plus a full session for each queued visitor ahead, divided by chat capacity and rounded up to a whole second. Closing a queued tab removes it from the queue.
+4. The server sends `{ "status": "verified" }` on the same socket when a slot opens. Each admitted chat has its own agent, history and download state. The server sends `session_expired` after `SESSION_DURATION` minutes, including when the chat is idle. Closing a chat releases its slot and cancels its work in progress. `MAX_CONCURRENT_REQUESTS` limits how many admitted chats can run requests at once.
+5. Subsequent messages can be:
 	 - Chat: `{ "type": "chat", "query": "List my courses" }`. The reply streams back as several frames:
 		 - `{ "type": "tool", "name": "canvas_list_courses" }` while the agent calls a Canvas tool
 		 - `{ "type": "delta", "text": "..." }` chunks of the answer as it is generated
@@ -180,6 +182,12 @@ Connection flow:
 		 - Server streams the final status and statistics
 
 Turnstile tokens come from the browser widget, so the server can't be driven from a script. To exercise it without a browser, run the tests below; they call the same message handler directly.
+
+### WebSocket account modes
+
+- `CANVAS_ACCOUNT_MODE=demo` serves one chat at a time from a complete local snapshot of the demo account. Set `CANVAS_SANDBOX=yes` and `CANVAS_SANDBOX_REFRESH=no`. The WebSocket process uses the simulated sandbox credentials, skips live capture, and scopes downloads and knowledge bases to the `demo` account. Use only public-demo-approved content in this snapshot.
+- `CANVAS_ACCOUNT_MODE=personal` enables individual accounts on a separate HTTPS deployment. Set `CANVAS_SANDBOX=no`, `CANVAS_URL` to the institution’s Canvas HTTPS origin, and the allowed web origin and Turnstile hostname for that deployment. Register an institution-issued Canvas OAuth developer key with the exact `CANVAS_OAUTH_CALLBACK_URL` on the WebSocket server’s `/oauth/callback` route. Set the OAuth client ID, secret, and allowed frontend `CANVAS_OAUTH_RETURN_URL`. If the key is scoped, configure `CANVAS_OAUTH_SCOPE` with the space-separated profile and read scopes you want to enable. Route HTTPS `/oauth/start` and `/oauth/callback` to the same server process as WebSockets. Build the frontend with `VITE_CANVAS_ACCOUNT_MODE=personal` and a `wss://` endpoint. Users sign in on Canvas. The backend verifies their identity and sends the browser a one-time ticket to include as `canvas_ticket` in the first WebSocket frame. Each account has independent download storage and knowledge bases. `MAX_CONVERSATIONS` controls the number of simultaneous sessions.
+- `CANVAS_ACCOUNT_MODE=shared` is the default for existing installations using a single account from the environment. Use `demo` for public demos.
 
 ---
 
@@ -220,7 +228,7 @@ pip install pytest
 pytest tests
 ```
 
-The end-to-end tests use a scripted fake OpenAI client, so they need no API key, Canvas account or network. They cover the model price cap, streaming, multi-turn memory, native tool-call history, the repeated-call guard, the WebSocket message handler (chat, `reset`), the terminal chat panel, and LaTeX extraction. Rendering tests also compile real LaTeX when `latex` and `dvisvgm` are installed, and are skipped otherwise. `python tests/test_end_to_end.py` runs them without pytest.
+The end-to-end tests use scripted OpenAI and Canvas responses, including local WebSocket and HTTP servers. They verify that personal sessions keep their credentials, course data, history and downloads separate, that forged OAuth callbacks and reused sign-in tickets are rejected, and that demo sessions enforce the one-chat limit and release idle slots on expiry. LaTeX rendering tests use `latex` and `dvisvgm` when available. `python tests/test_end_to_end.py` runs that file without pytest.
 
 ---
 

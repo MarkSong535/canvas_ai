@@ -3,17 +3,9 @@ import { useCallback, useEffect, useReducer, useRef } from "react";
 import { initialState, reducer } from "./chatState";
 import type { ClientMessage, Course, ServerMessage } from "./protocol";
 
-type Options = {
-  endpoint: string;
-  // Called when the socket closes; the page then asks Turnstile for a fresh token to reconnect with
-  onClosed: () => void;
-};
-
-export function useCanvasSocket({ endpoint, onClosed }: Options) {
+export function useCanvasSocket(endpoint: string) {
   const [state, dispatch] = useReducer(reducer, initialState);
   const wsRef = useRef<WebSocket | null>(null);
-  const onClosedRef = useRef(onClosed);
-  onClosedRef.current = onClosed;
 
   // Re-rendering Markdown + math on every delta is wasteful; coalesce deltas to one update per frame.
   // Any other frame flushes first, so ordering is kept.
@@ -36,28 +28,38 @@ export function useCanvasSocket({ endpoint, onClosed }: Options) {
   }, []);
 
   const connect = useCallback(
-    (token: string) => {
+    (token: string, canvasTicket?: string) => {
       const current = wsRef.current;
       if (!token || (current && (current.readyState === WebSocket.OPEN || current.readyState === WebSocket.CONNECTING))) return;
       dispatch({ kind: "badge", text: "connecting…" });
       const ws = new WebSocket(endpoint);
       wsRef.current = ws;
+      let verified = false;
+      let connectionError = "";
       ws.onopen = () => {
         dispatch({ kind: "badge", text: "verifying…" });
-        ws.send(JSON.stringify({ type: "verify", token } satisfies ClientMessage));
+        ws.send(JSON.stringify({ type: "verify", token, canvas_ticket: canvasTicket } satisfies ClientMessage));
+        canvasTicket = undefined;
       };
-      ws.onclose = () => {
+      ws.onclose = (event) => {
         if (wsRef.current !== ws) return;
+        wsRef.current = null;
         deltaBuffer.current = "";
         flushDeltas();
-        dispatch({ kind: "closed" });
-        onClosedRef.current();
+        dispatch({ kind: "closed", error: connectionError || (event.code === 1013
+          ? "All chat sessions are in use. Try again shortly."
+          : "The connection closed. Try again.") });
       };
       ws.onmessage = (event) => {
         let msg: ServerMessage;
         try {
           msg = JSON.parse(event.data);
         } catch {
+          return;
+        }
+        if (typeof msg !== "object" || msg === null) return;
+        if ("error" in msg && (!verified || msg.status === "session_expired")) {
+          connectionError = msg.error;
           return;
         }
         if ("type" in msg && msg.type === "delta") {
@@ -68,7 +70,10 @@ export function useCanvasSocket({ endpoint, onClosed }: Options) {
         flushDeltas();
         dispatch({ kind: "server", msg });
         // Load the course list as soon as the connection is verified
-        if ("status" in msg && msg.status === "verified") send({ type: "download" });
+        if ("status" in msg && msg.status === "verified") {
+          verified = true;
+          send({ type: "download" });
+        }
       };
     },
     [endpoint, flushDeltas, send],
@@ -86,7 +91,8 @@ export function useCanvasSocket({ endpoint, onClosed }: Options) {
   return {
     state,
     connect,
-    setBadge: useCallback((text: string) => dispatch({ kind: "badge", text }), []),
+    failVerification: () => dispatch({ kind: "closed", error: "Cloudflare verification is unavailable. Try again." }),
+    retryConnection: () => dispatch({ kind: "retry" }),
     sendChat: (text: string) => {
       if (state.pending || !state.connected || !send({ type: "chat", query: text })) return false;
       dispatch({ kind: "send", text });

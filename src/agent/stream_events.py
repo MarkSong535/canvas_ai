@@ -76,7 +76,8 @@ async def stream_agent_events(agent: Any, task: str, reset: bool = False, tier: 
 
     When the agent has a `router`, the question is routed once, before the run, to a model tier (or to `tier`
     when given): a {"type": "route", "tier"} event comes first, and the final event adds `tier`,
-    `can_escalate` (the run struggled and a higher tier exists; only the user may accept) and `struggled`.
+    `can_escalate` (the run hit the step limit and a higher tier exists; only the user may accept) and
+    `struggled` (every sign of struggle, reported even when no retry is offered).
     """
     router = getattr(agent, "router", None)
     route = None

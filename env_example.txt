@@ -11,8 +11,18 @@ LOG_LEVEL=INFO
 
 CANVAS_URL=https://instituation.instructure.com/
 CANVAS_ACCESS_TOKEN=your_canvas_access_token_here
+# WebSocket account mode: shared = use the environment account; demo = one sandbox chat;
+# personal = use Canvas OAuth for individual accounts
+CANVAS_ACCOUNT_MODE=shared
+# Personal mode only. Register the HTTPS callback with your institution's Canvas developer key.
+# CANVAS_OAUTH_CLIENT_ID=
+# CANVAS_OAUTH_CLIENT_SECRET=
+# CANVAS_OAUTH_SCOPE=
+# CANVAS_OAUTH_CALLBACK_URL=https://socket.example.org/oauth/callback
+# CANVAS_OAUTH_RETURN_URL=https://app.example.org/canvas/
 
 # WebSocket Server Config
+CANVAS_WS_ORIGINS=https://markso.ng
 # Clients must pass a Cloudflare Turnstile check: the page's widget token is verified with this secret,
 # and Cloudflare must report one of these hostnames and this action
 TURNSTILE_SECRET=your_turnstile_secret_key_here
@@ -26,7 +36,7 @@ WSS_KEYFILE=your_keyfile_here
 # Max duration of a session in minutes
 SESSION_DURATION=10
 
-# Max open conversations (one per WebSocket connection; each has its own agent and history). Default 20
+# Max open conversations. Default 20. Demo mode always enforces 1.
 MAX_CONVERSATIONS=20
 # Max requests running at once across all conversations; extra requests wait their turn. Unset = no extra limit
 MAX_CONCURRENT_REQUESTS=4

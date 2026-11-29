@@ -12,19 +12,25 @@ import json
 import os
 import sys
 import tempfile
+from http.cookies import SimpleCookie
 from types import SimpleNamespace as NS
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import aiohttp  # noqa: E402
 from aiohttp import web  # noqa: E402
+import pytest  # noqa: E402
 import websockets  # noqa: E402
+from yarl import URL  # noqa: E402
 
 from test_end_to_end import USAGE, FakeStream, chunk  # noqa: E402 - also sets placeholder env vars
+from file_index_downloader import fetch_all_pages  # noqa: E402
 import ws_server  # noqa: E402
 from configs.canvas_agent_config import agent_config  # noqa: E402
-from src.canvas_account import CanvasAccount  # noqa: E402
+from src.canvas_account import CanvasAccount, DEMO_ACCOUNT_KEY, authenticate_canvas_account  # noqa: E402
+from src.canvas_oauth import COOKIE_NAME, CanvasOAuth  # noqa: E402
 from src.models.openaillm import OpenAIServerModel  # noqa: E402
 from src.registry import AGENT  # noqa: E402
 from src.tools.canvas_tools import CanvasListCourses  # noqa: E402
@@ -47,6 +53,8 @@ class FakeCanvas:
 
     async def start(self):
         app = web.Application()
+        app.router.add_post("/login/oauth2/token", self.exchange)
+        app.router.add_get("/api/v1/users/self/profile", self.profile)
         app.router.add_get("/api/v1/courses", self.courses)
         app.router.add_get("/api/v1/courses/{course_id}/modules", self.empty)
         app.router.add_get("/api/v1/courses/{course_id}/files", self.files)
@@ -66,6 +74,20 @@ class FakeCanvas:
         if token not in COURSES:
             raise web.HTTPUnauthorized()
         return token
+
+    async def profile(self, request):
+        token = self._token(request)
+        return web.json_response({"id": {"alice-token": 101, "bob-token": 202}[token]})
+
+    async def exchange(self, request):
+        data = await request.post()
+        assert data["grant_type"] == "authorization_code"
+        assert data["client_id"] == "oauth-test-client"
+        assert data["client_secret"] == "oauth-test-secret"
+        assert data["redirect_uri"] == "https://socket.example.test/oauth/callback"
+        if data["code"] not in {"alice", "bob"}:
+            return web.json_response({"error": "invalid_grant"}, status=400)
+        return web.json_response({"access_token": f"{data['code']}-token", "expires_in": 3600})
 
     async def courses(self, request):
         token = self._token(request)
@@ -140,36 +162,65 @@ async def recv_until_final(socket, frames):
             return frame
 
 
-async def _overlapping_chats():
+def configure_oauth(monkeypatch, canvas_url):
+    monkeypatch.setenv("CANVAS_URL", canvas_url)
+    monkeypatch.setenv("CANVAS_OAUTH_CLIENT_ID", "oauth-test-client")
+    monkeypatch.setenv("CANVAS_OAUTH_CLIENT_SECRET", "oauth-test-secret")
+    monkeypatch.setenv("CANVAS_OAUTH_CALLBACK_URL", "https://socket.example.test/oauth/callback")
+    monkeypatch.setenv("CANVAS_OAUTH_RETURN_URL", "https://app.example.test/canvas/")
+    oauth = CanvasOAuth(["https://app.example.test"])
+    monkeypatch.setattr(ws_server, "canvas_oauth", oauth)
+    return oauth
+
+
+async def oauth_result(server_url, code, *, matching_state=True):
+    async with aiohttp.ClientSession() as session:
+        async with session.get(server_url + "/oauth/start", allow_redirects=False) as resp:
+            assert resp.status == 303
+            authorize = URL(resp.headers["Location"])
+            assert authorize.path == "/login/oauth2/auth"
+            assert authorize.query["response_type"] == "code"
+            cookie = SimpleCookie(resp.headers["Set-Cookie"])[COOKIE_NAME]
+            assert cookie["secure"] and cookie["httponly"] and cookie["samesite"] == "Lax"
+        state = authorize.query["state"] if matching_state else "A" * 43
+        async with session.get(server_url + "/oauth/callback", params={"code": code, "state": state},
+                               headers={"Cookie": f"{COOKIE_NAME}={cookie.value}"}, allow_redirects=False) as resp:
+            assert resp.status == 303
+            assert resp.headers["Cache-Control"] == "no-store"
+            return URL(resp.headers["Location"])
+
+
+async def _overlapping_chats(monkeypatch):
     canvas = FakeCanvas()
     await canvas.start()
-    accounts = {
-        "alice": CanvasAccount(key="alice", url=canvas.url, token="alice-token"),
-        "bob": CanvasAccount(key="bob", url=canvas.url, token="bob-token"),
-    }
-    model_steps = {"alice": ["tool", "answer", "answer"], "bob": ["tool", "answer"]}
+    oauth = configure_oauth(monkeypatch, canvas.url)
+    model_steps = {"alice-token": ["tool", "answer", "answer"], "bob-token": ["tool", "answer"]}
     agents = {}
 
-    async def resolve(verification):
-        return accounts[verification["token"]]
-
     def factory(account):
-        agents[account.key] = agent_for(account, model_steps)
-        return agents[account.key]
+        name = account.token.removesuffix("-token")
+        agents[name] = agent_for(account, {account.key: model_steps[account.token]})
+        return agents[name]
 
     async def accept(token):
-        return token in accounts
+        return token == "turnstile-test"
 
-    saved = ws_server.ACCOUNT_RESOLVER, ws_server.AGENT_FACTORY, ws_server.verify_turnstile_token
-    ws_server.ACCOUNT_RESOLVER, ws_server.AGENT_FACTORY, ws_server.verify_turnstile_token = resolve, factory, accept
-    server = await websockets.serve(ws_server.websocket_handler, "127.0.0.1", 0, logger=None)
-    url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    monkeypatch.setattr(ws_server, "ACCOUNT_MODE", "personal")
+    monkeypatch.setattr(ws_server, "MAX_CONVERSATIONS", 2)
+    monkeypatch.setattr(ws_server, "AGENT_FACTORY", factory)
+    monkeypatch.setattr(ws_server, "verify_turnstile_token", accept)
+    server = await ws_server.serve(ws_server.websocket_handler, "127.0.0.1", 0, process_request=oauth.process_request)
+    address = f"127.0.0.1:{server.sockets[0].getsockname()[1]}"
     frames = {"alice": [], "bob": []}
     try:
-        alice = await websockets.connect(url)
-        bob = await websockets.connect(url)
+        alice = await websockets.connect(f"ws://{address}")
+        bob = await websockets.connect(f"ws://{address}")
         for name, socket in (("alice", alice), ("bob", bob)):
-            await socket.send(json.dumps({"type": "verify", "token": name}))
+            result = await oauth_result(f"http://{address}", name)
+            ticket = result.fragment.removeprefix("canvas_ticket=")
+            assert result == URL(f"https://app.example.test/canvas/#canvas_ticket={ticket}")
+            assert f"{name}-token" not in str(result)
+            await socket.send(json.dumps({"type": "verify", "token": "turnstile-test", "canvas_ticket": ticket}))
             assert await recv_until_final(socket, frames[name]) == {"status": "verified"}
 
         # Alice's course lookup is parked inside Canvas while Bob finishes a whole turn and resets
@@ -195,16 +246,19 @@ async def _overlapping_chats():
     finally:
         server.close()
         await server.wait_closed()
-        ws_server.ACCOUNT_RESOLVER, ws_server.AGENT_FACTORY, ws_server.verify_turnstile_token = saved
         await canvas.stop()
     return canvas, agents, frames, bob_answer, alice_answer, alice_follow_up
 
 
-def test_overlapping_conversations_stay_separate():
-    canvas, agents, frames, bob_answer, alice_answer, alice_follow_up = asyncio.run(_overlapping_chats())
+def test_overlapping_conversations_stay_separate(monkeypatch):
+    monkeypatch.delenv("CANVAS_ACCESS_TOKEN", raising=False)
+    canvas, agents, frames, bob_answer, alice_answer, alice_follow_up = asyncio.run(_overlapping_chats(monkeypatch))
 
     # Each Canvas request used the right student's credentials (one course lookup each)
-    assert sorted(canvas.hits) == [("alice-token", "/api/v1/courses"), ("bob-token", "/api/v1/courses")]
+    assert sorted(canvas.hits) == [
+        (token, path) for token in ("alice-token", "bob-token")
+        for path in ("/api/v1/courses", "/api/v1/users/self/profile")
+    ]
 
     # Each socket got only its own progress frames and answer
     assert bob_answer["answer"] == f"Courses I know about: {BOB_COURSE}"
@@ -310,8 +364,8 @@ def test_request_limit_queues_instead_of_refusing():
         return {"done": name}
 
     async def run():
-        first = asyncio.ensure_future(ws_server._run_request(request("first")))
-        second = asyncio.ensure_future(ws_server._run_request(request("second")))
+        first = asyncio.ensure_future(ws_server._run_request(lambda: request("first")))
+        second = asyncio.ensure_future(ws_server._run_request(lambda: request("second")))
         await asyncio.sleep(0.05)
         waiting = list(started)  # the second must still be queued behind the first
         release_first.set()
@@ -327,7 +381,236 @@ def test_request_limit_queues_instead_of_refusing():
     assert (first, second) == ({"done": "first"}, {"done": "second"})
 
 
+def test_demo_only_admits_one_sandbox_session_and_expires_an_idle_slot(monkeypatch):
+    monkeypatch.setattr(ws_server, "ACCOUNT_MODE", "demo")
+    monkeypatch.setattr(ws_server, "MAX_CONVERSATIONS", 20)
+    monkeypatch.setattr(ws_server, "SESSION_DURATION_MINUTES", 1 / 120)
+    monkeypatch.setenv("CANVAS_URL", "http://127.0.0.1:1234")
+    monkeypatch.setenv("CANVAS_ACCESS_TOKEN", "sandbox-test")
+    monkeypatch.setattr(ws_server.canvas_sandbox, "active_url", lambda: "http://127.0.0.1:1234")
+    accounts = []
+
+    async def verify(token):
+        return token == "turnstile-test"
+
+    async def join(socket):
+        await socket.send(json.dumps({"type": "verify", "token": "turnstile-test", "canvas_ticket": "ignored"}))
+        return await recv_until_final(socket, [])
+
+    async def run():
+        async with websockets.serve(ws_server.websocket_handler, "127.0.0.1", 0) as server:
+            url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+            async with websockets.connect(url) as first, websockets.connect(url) as second:
+                assert await join(first) == {"status": "verified"}
+                assert await join(second) == {"status": "queued", "position": 1, "eta_seconds": 1}
+                assert len(accounts) == 1
+                assert (await recv_until_final(first, []))["status"] == "session_expired"
+                assert await recv_until_final(second, []) == {"status": "verified"}
+
+    monkeypatch.setattr(ws_server, "verify_turnstile_token", verify)
+    monkeypatch.setattr(ws_server, "AGENT_FACTORY", accounts.append)
+    asyncio.run(run())
+    assert [(account.key, account.token) for account in accounts] == [(DEMO_ACCOUNT_KEY, "sandbox-test")] * 2
+    assert all(not account.owns_vector_store(NS(metadata={})) for account in accounts)
+    assert not ws_server._active_chats and not ws_server._waiting_chats
+
+
+def test_waiting_chats_advance_in_order_when_tabs_close(monkeypatch):
+    monkeypatch.setattr(ws_server, "ACCOUNT_MODE", "shared")
+    monkeypatch.setattr(ws_server, "MAX_CONVERSATIONS", 1)
+    monkeypatch.setattr(ws_server, "SESSION_DURATION_MINUTES", 10)
+    monkeypatch.setattr(ws_server, "AGENT_FACTORY", lambda _: object())
+
+    async def verify(token):
+        return token == "turnstile-test"
+
+    monkeypatch.setattr(ws_server, "verify_turnstile_token", verify)
+
+    async def join(socket):
+        await socket.send(json.dumps({"type": "verify", "token": "turnstile-test"}))
+        return await recv_until_final(socket, [])
+
+    async def run():
+        work_cancelled = asyncio.Event()
+
+        async def work(conversation, message, send):
+            await send({"type": "delta", "text": "started"})
+            try:
+                await asyncio.Future()
+            finally:
+                work_cancelled.set()
+
+        monkeypatch.setattr(ws_server, "handle_message", work)
+        async with websockets.serve(ws_server.websocket_handler, "127.0.0.1", 0) as server:
+            url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+            async with (websockets.connect(url) as active, websockets.connect(url) as leaving,
+                        websockets.connect(url) as next_chat, websockets.connect(url) as following):
+                assert await join(active) == {"status": "verified"}
+                assert await join(leaving) == {"status": "queued", "position": 1, "eta_seconds": 600}
+                assert await join(next_chat) == {"status": "queued", "position": 2, "eta_seconds": 1200}
+                assert await join(following) == {"status": "queued", "position": 3, "eta_seconds": 1800}
+                await leaving.close()
+                assert await recv_until_final(next_chat, []) == {"status": "queued", "position": 1, "eta_seconds": 600}
+                assert (await recv_until_final(following, []))["position"] == 2
+
+                # Closing an active tab cancels its work and admits the oldest waiter on its existing socket.
+                await active.send(json.dumps({"type": "chat", "query": "test"}))
+                assert json.loads(await asyncio.wait_for(active.recv(), 5)) == {"type": "delta", "text": "started"}
+                await active.close()
+                assert await recv_until_final(next_chat, []) == {"status": "verified"}
+                assert work_cancelled.is_set()
+                assert (await recv_until_final(following, []))["position"] == 1
+                await next_chat.close()
+                assert await recv_until_final(following, []) == {"status": "verified"}
+
+    asyncio.run(run())
+    assert not ws_server._active_chats and not ws_server._waiting_chats
+
+
+def test_queue_eta_divides_the_combined_remaining_work_by_capacity(monkeypatch):
+    monkeypatch.setattr(ws_server, "ACCOUNT_MODE", "shared")
+    monkeypatch.setattr(ws_server, "MAX_CONVERSATIONS", 2)
+    monkeypatch.setattr(ws_server, "SESSION_DURATION_MINUTES", 10)
+    monkeypatch.setattr(ws_server, "AGENT_FACTORY", lambda _: object())
+
+    async def verify(token):
+        return token == "turnstile-test"
+
+    monkeypatch.setattr(ws_server, "verify_turnstile_token", verify)
+
+    async def run():
+        async with websockets.serve(ws_server.websocket_handler, "127.0.0.1", 0) as server:
+            url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+            async with (websockets.connect(url) as first, websockets.connect(url) as second,
+                        websockets.connect(url) as third, websockets.connect(url) as fourth):
+                for socket in (first, second):
+                    await socket.send(json.dumps({"type": "verify", "token": "turnstile-test"}))
+                    assert await recv_until_final(socket, []) == {"status": "verified"}
+                deadline_one, deadline_two = ws_server._active_chats.keys()
+                now = asyncio.get_running_loop().time()
+                ws_server._active_chats.update({deadline_one: now + 240, deadline_two: now + 360})
+                await third.send(json.dumps({"type": "verify", "token": "turnstile-test"}))
+                assert await recv_until_final(third, []) == {"status": "queued", "position": 1, "eta_seconds": 300}
+                await fourth.send(json.dumps({"type": "verify", "token": "turnstile-test"}))
+                assert await recv_until_final(fourth, []) == {"status": "queued", "position": 2, "eta_seconds": 600}
+
+    asyncio.run(run())
+    assert not ws_server._active_chats and not ws_server._waiting_chats
+
+
+def test_demo_refuses_to_start_without_a_complete_snapshot(monkeypatch, tmp_path):
+    monkeypatch.setattr(ws_server, "ACCOUNT_MODE", "demo")
+    monkeypatch.setattr(ws_server, "WSS_ENABLED", False)  # a local .env may enable TLS with absent cert files
+    monkeypatch.setenv("CANVAS_SANDBOX", "yes")
+    monkeypatch.setenv("CANVAS_SANDBOX_DIR", str(tmp_path))
+    with pytest.raises(RuntimeError, match="requires a complete Canvas sandbox"):
+        asyncio.run(ws_server.run_server(host="127.0.0.1", port=0))
+
+
+def test_session_deadline_cancels_active_work(monkeypatch):
+    monkeypatch.setattr(ws_server, "SESSION_DURATION_MINUTES", 1 / 120)
+    monkeypatch.setattr(ws_server, "ACCOUNT_MODE", "shared")
+    monkeypatch.setattr(ws_server, "AGENT_FACTORY", lambda _: object())
+
+    async def verify(token):
+        return token == "turnstile-test"
+
+    async def run():
+        cancelled = asyncio.Event()
+
+        async def work(conversation, message, send):
+            await send({"type": "delta", "text": "started"})
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        monkeypatch.setattr(ws_server, "handle_message", work)
+        async with websockets.serve(ws_server.websocket_handler, "127.0.0.1", 0) as server:
+            url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+            async with websockets.connect(url) as socket:
+                await socket.send(json.dumps({"type": "verify", "token": "turnstile-test"}))
+                assert await recv_until_final(socket, []) == {"status": "verified"}
+                await socket.send(json.dumps({"type": "chat", "query": "test"}))
+                assert json.loads(await asyncio.wait_for(socket.recv(), 5)) == {"type": "delta", "text": "started"}
+                assert (await recv_until_final(socket, []))["status"] == "session_expired"
+                assert cancelled.is_set()
+
+    monkeypatch.setattr(ws_server, "verify_turnstile_token", verify)
+    asyncio.run(run())
+    assert not ws_server._active_chats and not ws_server._waiting_chats
+
+
+def test_personal_mode_rejects_forged_oauth_state_and_reused_sign_in_tickets(monkeypatch):
+    monkeypatch.setattr(ws_server, "ACCOUNT_MODE", "personal")
+    monkeypatch.setattr(ws_server, "MAX_CONVERSATIONS", 1)
+    factory_calls = []
+
+    async def verify(token):
+        return token == "turnstile-test"
+
+    async def run():
+        canvas = FakeCanvas()
+        await canvas.start()
+        oauth = configure_oauth(monkeypatch, canvas.url)
+        try:
+            async with ws_server.serve(ws_server.websocket_handler, "127.0.0.1", 0,
+                                       process_request=oauth.process_request) as server:
+                address = f"127.0.0.1:{server.sockets[0].getsockname()[1]}"
+                assert (await oauth_result(f"http://{address}", "alice", matching_state=False)).fragment == "canvas_sign_in=failed"
+                assert canvas.hits == []
+                assert (await oauth_result(f"http://{address}", "wrong")).fragment == "canvas_sign_in=failed"
+                ticket = (await oauth_result(f"http://{address}", "alice")).fragment.removeprefix("canvas_ticket=")
+                for token, expected in ((None, "sign_in_error"), (ticket, "verified"), (ticket, "sign_in_error")):
+                    async with websockets.connect(f"ws://{address}") as socket:
+                        await socket.send(json.dumps({"type": "verify", "token": "turnstile-test", "canvas_ticket": token}))
+                        assert (await recv_until_final(socket, []))["status"] == expected
+                        if expected == "sign_in_error":
+                            await socket.wait_closed()
+                            assert socket.close_code == 1008
+                account = await authenticate_canvas_account("alice-token")
+                assert account == factory_calls[0]
+                assert account.storage_root.name.startswith("canvas-")
+        finally:
+            await canvas.stop()
+
+    monkeypatch.setattr(ws_server, "verify_turnstile_token", verify)
+    monkeypatch.setattr(ws_server, "AGENT_FACTORY", factory_calls.append)
+    asyncio.run(run())
+    assert len(factory_calls) == 1
+    assert not ws_server._active_chats and not ws_server._waiting_chats
+
+
+def test_canvas_pagination_keeps_credentials_on_the_configured_origin():
+    async def run():
+        requests = []
+
+        async def pages(request):
+            requests.append((request.path_qs, request.headers["Authorization"]))
+            if "page" not in request.query:
+                link = '<?page=2>; rel="next"'
+            else:
+                link = '<https://other.example.invalid/courses>; rel="next"'
+            return web.json_response([], headers={"Link": link})
+
+        app = web.Application()
+        app.router.add_get("/courses", pages)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        try:
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            _, port = runner.addresses[0]
+            async with aiohttp.ClientSession() as session:
+                with pytest.raises(RuntimeError, match="pagination left the configured origin"):
+                    await fetch_all_pages(session, f"http://127.0.0.1:{port}/courses",
+                                          {"Authorization": "Bearer test"}, raise_on_error=True)
+        finally:
+            await runner.cleanup()
+        assert requests == [("/courses", "Bearer test"), ("/courses?page=2", "Bearer test")]
+
+    asyncio.run(run())
+
+
 if __name__ == "__main__":
-    for name, fn in [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_")]:
-        fn()
-        print(f"PASS {name}")
+    sys.exit(pytest.main([__file__]))

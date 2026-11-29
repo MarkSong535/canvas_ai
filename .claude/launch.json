@@ -15,6 +15,24 @@
         "--strictPort"
       ],
       "port": 5173
+    },
+    {
+      "name": "web-local-queue",
+      "runtimeExecutable": "env",
+      "runtimeArgs": [
+        "VITE_WS_ENDPOINT=ws://127.0.0.1:8775/",
+        "VITE_SKIP_TURNSTILE=1",
+        "npm",
+        "--prefix",
+        "web",
+        "run",
+        "dev",
+        "--",
+        "--port",
+        "5174",
+        "--strictPort"
+      ],
+      "port": 5174
     }
   ]
 }

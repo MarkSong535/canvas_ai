@@ -23,6 +23,7 @@ from rich.progress import Progress, SpinnerColumn, BarColumn, DownloadColumn, Tr
 from rich.table import Table
 from rich.panel import Panel
 from rich.tree import Tree
+from yarl import URL
 
 from src.canvas_account import CanvasAccount
 
@@ -120,11 +121,12 @@ def sanitize_filename(name: str) -> str:
 async def fetch_all_pages(session, url, headers, params=None, *, raise_on_error=False):
     """Retrieve all pages of a paginated Canvas API endpoint."""
     all_data = []
-    current_url = url
+    current_url = URL(url)
+    origin = current_url.origin()
     
     while current_url:
         try:
-            async with session.get(current_url, headers=headers, params=params) as response:
+            async with session.get(current_url, headers=headers, params=params, allow_redirects=False) as response:
                 if response.status == 200:
                     data = await response.json()
                     if isinstance(data, list):
@@ -132,14 +134,10 @@ async def fetch_all_pages(session, url, headers, params=None, *, raise_on_error=
                     else:
                         all_data.append(data)
                     
-                    # Inspect pagination headers for the next page
-                    link_header = response.headers.get('Link', '')
-                    current_url = None
-                    if link_header:
-                        for link in link_header.split(','):
-                            if 'rel="next"' in link:
-                                current_url = link[link.find('<')+1:link.find('>')]
-                                break
+                    link = response.links.get("next")
+                    current_url = link["url"] if link is not None else None
+                    if current_url is not None and (current_url.origin() != origin or current_url.user is not None):
+                        raise RuntimeError("Canvas pagination left the configured origin.")
                     params = None  # Subsequent requests should not include original params
                 else:
                     if raise_on_error:
@@ -302,7 +300,7 @@ async def get_course_files(session, canvas_url, headers, course_id):
             params={"per_page": 100}
         )
         return files
-    except:
+    except Exception:
         # As a fallback, iterate through folders manually.
         try:
             folders = await fetch_all_pages(
@@ -323,7 +321,7 @@ async def get_course_files(session, canvas_url, headers, course_id):
                 all_files.extend(folder_files)
             
             return all_files
-        except:
+        except Exception:
             return []
 
 
@@ -336,7 +334,7 @@ async def get_file_info(session, canvas_url, headers, file_id):
         ) as response:
             if response.status == 200:
                 return await response.json()
-    except:
+    except Exception:
         pass
     return None
 

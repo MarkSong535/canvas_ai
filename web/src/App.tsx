@@ -3,12 +3,10 @@ import { Composer, type ComposerHandle } from "./components/Composer";
 import { CourseModal } from "./components/CourseModal";
 import { Header } from "./components/Header";
 import { MessageList } from "./components/MessageList";
-import { Turnstile, type TurnstileHandle } from "./components/Turnstile";
-import { TURNSTILE_ACTION, TURNSTILE_SITEKEY, WS_ENDPOINT } from "./config";
+import { Turnstile } from "./components/Turnstile";
+import { CANVAS_SIGN_IN_URL, PERSONAL_ACCOUNT_MODE, TURNSTILE_ACTION, TURNSTILE_SITEKEY, WS_ENDPOINT } from "./config";
 import type { Course } from "./protocol";
 import { useCanvasSocket } from "./useCanvasSocket";
-
-const RETRY_VERIFICATION_MS = 3000;
 
 // A short-lived message shown in place of the course status, e.g. after requesting a download
 function useTransientText() {
@@ -23,29 +21,21 @@ function useTransientText() {
   return [text, show] as const;
 }
 
+function formatWait(seconds: number): string {
+  const minutes = Math.floor(seconds / 60);
+  const remainder = seconds % 60;
+  return minutes > 0 ? `${minutes} min ${remainder} sec` : `${remainder} sec`;
+}
+
 export default function App() {
-  const turnstile = useRef<TurnstileHandle>(null);
   const composer = useRef<ComposerHandle>(null);
-  const retryTimer = useRef<number | undefined>(undefined);
-  const connectedRef = useRef(false);
+  const [signIn] = useState(() => new URLSearchParams(PERSONAL_ACCOUNT_MODE ? window.location.hash.slice(1) : ""));
+  const canvasTicket = useRef(signIn.get("canvas_ticket") ?? undefined);
+  const [signedIn, setSignedIn] = useState(Boolean(canvasTicket.current));
   const [modalOpen, setModalOpen] = useState(false);
   const [courseNote, showCourseNote] = useTransientText();
 
-  // After a disconnect, ask Turnstile for a fresh token; its callback reconnects
-  const retryVerification = useCallback(() => {
-    window.clearTimeout(retryTimer.current);
-    retryTimer.current = window.setTimeout(() => {
-      if (connectedRef.current) return;
-      setBadge("verifying…");
-      turnstile.current?.reset();
-    }, RETRY_VERIFICATION_MS);
-  }, []);
-
-  const { state, connect, sendChat, escalate, newChat, downloadCourses, setBadge } = useCanvasSocket({
-    endpoint: WS_ENDPOINT,
-    onClosed: retryVerification,
-  });
-  connectedRef.current = state.connected;
+  const { state, connect, sendChat, escalate, newChat, downloadCourses, failVerification, retryConnection } = useCanvasSocket(WS_ENDPOINT);
   const { connected, pending, courses, coursesLoaded } = state;
 
   useEffect(() => {
@@ -54,7 +44,13 @@ export default function App() {
       showCourseNote("");
     }
   }, [connected, showCourseNote]);
-  useEffect(() => () => window.clearTimeout(retryTimer.current), []);
+
+  useEffect(() => {
+    if (signIn.has("canvas_ticket") || signIn.has("canvas_sign_in")) {
+      window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
+      signIn.delete("canvas_ticket");
+    }
+  }, [signIn]);
 
   let courseStatus = courseNote;
   if (!courseStatus) {
@@ -94,21 +90,37 @@ export default function App() {
             composer.current?.focus();
           }}
         />
-        {/* Stays mounted while connected so the widget can be reset for a fresh token after a disconnect */}
-        <div className="verification-overlay" hidden={connected}>
-          <Turnstile
-            ref={turnstile}
-            sitekey={TURNSTILE_SITEKEY}
-            action={TURNSTILE_ACTION}
-            onToken={connect}
-            onExpired={() => {
-              if (!connectedRef.current) retryVerification();
-            }}
-            onError={() => {
-              if (!connectedRef.current) setBadge("verification unavailable");
-            }}
-          />
-        </div>
+        {!connected && (
+          <div className="verification-overlay">
+            {state.connectionError ? (
+              <div className="verification-panel">
+                <p role="status">{state.connectionError}</p>
+                <button type="button" className="new-chat-btn" onClick={() => {
+                  // A ticket is cleared once sent; one still here (Turnstile failed first) can still be used
+                  setSignedIn(Boolean(canvasTicket.current));
+                  retryConnection();
+                }}>Try again</button>
+              </div>
+            ) : state.queue ? (
+              <div className="verification-panel">
+                <h2 role="status">{`You’re #${state.queue.position} in line`}</h2>
+                <p>Estimated wait {formatWait(state.queue.eta_seconds)}</p>
+                <p>Keep this tab open. Your chat will start automatically.</p>
+              </div>
+            ) : PERSONAL_ACCOUNT_MODE && !signedIn ? (
+              <div className="verification-panel">
+                {signIn.has("canvas_sign_in") && <p role="status">Canvas sign-in didn’t finish. Try again.</p>}
+                <a className="new-chat-btn" href={CANVAS_SIGN_IN_URL}>Sign in with Canvas</a>
+              </div>
+            ) : (
+              <Turnstile sitekey={TURNSTILE_SITEKEY} action={TURNSTILE_ACTION} onToken={(token) => {
+                const ticket = canvasTicket.current;
+                canvasTicket.current = undefined;
+                connect(token, ticket);
+              }} onError={failVerification} />
+            )}
+          </div>
+        )}
         <MessageList
           messages={state.messages}
           stream={state.stream}

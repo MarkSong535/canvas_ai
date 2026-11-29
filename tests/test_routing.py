@@ -1,6 +1,6 @@
 """
-Model routing tests: rules, the classifier, one route per question, and escalation that only happens when the
-user asks for it. Uses the fake streaming OpenAI client from test_end_to_end.
+Model routing tests: rules, the classifier, one route per question, and escalation that is offered only after a
+run hits the step limit and only happens when the user asks for it. Uses the fake streaming OpenAI client from test_end_to_end.
 Run with `pytest tests` or `python tests/test_routing.py`.
 """
 
@@ -83,18 +83,23 @@ def test_route_once_offer_escalation_and_retry_only_on_request():
     assert events[0] == {"type": "route", "tier": "simple"}
     assert events[-1]["tier"] == "simple" and events[-1]["can_escalate"] is False
 
-    # The simple tier struggles (repeats a call): an offer, but nothing escalates on its own
     # A single repeat (routine; answered from memory) with a good answer is not a struggle
     completions["simple"].script += [tool_turn("g1"), tool_turn("g2"), answer_turn("g3", '{"answer": "Nothing is due."}')]
     events = asyncio.run(collect(stream_agent_events(agent, "Any to-dos?")))
     assert events[-1]["can_escalate"] is False and events[-1]["struggled"] == []
 
-    # The simple tier goes in circles: an offer, but nothing escalates on its own
-    completions["simple"].script += [tool_turn("b1"), tool_turn("b2"), tool_turn("b4"),
-                                     answer_turn("b3", '{"answer": "Not sure."}')]
+    # Going in circles but answering within the step limit counts as solved: the struggle is reported, no offer
+    completions["simple"].script += [tool_turn("h1"), tool_turn("h2"), tool_turn("h4"),
+                                     answer_turn("h3", '{"answer": "I cannot tell."}')]
     events = asyncio.run(collect(stream_agent_events(agent, "Show my grades")))
-    assert events[-1]["can_escalate"] is True and "kept repeating tool calls" in events[-1]["struggled"]
-    assert not completions["standard"].calls, "no automatic escalation"
+    assert "kept repeating tool calls" in events[-1]["struggled"] and "no clear answer" in events[-1]["struggled"]
+    assert events[-1]["can_escalate"] is False
+
+    # The simple tier runs out of steps: an offer, but nothing escalates on its own
+    completions["simple"].script += [tool_turn(f"b{i}") for i in range(agent.max_steps)]
+    events = asyncio.run(collect(stream_agent_events(agent, "Show my grades")))
+    assert events[-1]["can_escalate"] is True and "hit the step limit" in events[-1]["struggled"]
+    assert not completions["simple"].script and not completions["standard"].calls, "no automatic escalation"
 
     # The user accepts: the same question is retried one tier up, replacing the struggling attempt
     completions["standard"].script += [answer_turn("c1", '{"answer": "Your current grade is 93.5%."}')]
@@ -102,9 +107,9 @@ def test_route_once_offer_escalation_and_retry_only_on_request():
     assert events[0] == {"type": "route", "tier": "standard"}
     assert events[-1]["answer"] == "Your current grade is 93.5%."
     tasks = [s.task for s in agent.memory.steps if isinstance(s, TaskStep)]
-    assert len(tasks) == 3 and "Show my grades" in tasks[2], "the struggling attempt was replaced"
+    assert len(tasks) == 4 and "Show my grades" in tasks[3], "the struggling attempt was replaced"
     sent = json.dumps(completions["standard"].calls[-1]["messages"])
-    assert "Not sure." not in sent, "the stronger model doesn't see the failed attempt"
+    assert '"b0"' not in sent, "the stronger model doesn't see the failed attempt"
     assert "Lab 1 is due Friday." in sent, "but it keeps the earlier conversation"
 
 
@@ -112,9 +117,10 @@ def test_no_offer_at_the_top_tier():
     router, completions, _ = make_router()
     agent, _ = make_agent([])
     agent.router = router
-    completions["hard"].script += [tool_turn("d1"), tool_turn("d2"), answer_turn("d3", '{"answer": "I cannot tell."}')]
+    completions["hard"].script += [tool_turn(f"d{i}") for i in range(agent.max_steps)]
     events = asyncio.run(collect(stream_agent_events(agent, "Prove the theorem step by step")))
-    assert events[-1]["tier"] == "hard" and events[-1]["struggled"] and events[-1]["can_escalate"] is False
+    assert events[-1]["tier"] == "hard" and "hit the step limit" in events[-1]["struggled"]
+    assert events[-1]["can_escalate"] is False
     events = asyncio.run(collect(escalate_events(agent)))
     assert events[-1]["can_escalate"] is False and "no earlier answer" in events[-1]["answer"].lower()
 
@@ -127,7 +133,7 @@ def test_websocket_escalate_message():
     agent, _ = make_agent([])
     agent.router = router
     conversation = ws_server.Conversation(account=CanvasAccount(key="test", url="https://canvas.example.com", token="t"), agent=agent)
-    completions["simple"].script += [tool_turn("e1"), tool_turn("e2"), tool_turn("e4"), answer_turn("e3", '{"answer": "Hmm."}')]
+    completions["simple"].script += [tool_turn(f"e{i}") for i in range(agent.max_steps)]
     completions["standard"].script += [answer_turn("f1", '{"answer": "Here it is."}')]
     frames = []
 

@@ -801,6 +801,12 @@ textarea::placeholder {
   background: var(--bg);
   z-index: 1000;
 }
-.verification-overlay[hidden] {
-  display: none;
+.verification-panel {
+  display: grid;
+  justify-items: start;
+  gap: 12px;
+  width: min(360px, calc(100vw - 48px));
+}
+.verification-panel a {
+  text-decoration: none;
 }

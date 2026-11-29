@@ -6,8 +6,9 @@ Each question is routed ONCE, before the agent starts, to one of three tiers (co
     standard  explanations, or a few lookups combined
     hard      multi-step reasoning: derivations, proofs, problem solving, math or chemistry work
 Obvious cases are decided by rules; anything unclear is classified by the cheap classifier model.
-The model never changes in the middle of a question. If a run shows signs of struggle on a lower tier, the
-answer carries an offer to escalate, and only the user can accept it (retry the question one tier up).
+The model never changes in the middle of a question. If a run on a lower tier hits the step limit, the answer
+carries an offer to escalate, and only the user can accept it (retry the question one tier up). A question
+answered within the step limit is never offered escalation.
 """
 
 import re
@@ -142,10 +143,15 @@ def drop_last_turn(agent) -> None:
 
 
 def assess_turn(agent, answer: str, route: Route, router: ModelRouter) -> Assessment:
-    """Look at the steps of the question that just finished for signs the model struggled."""
+    """Look at the steps of the question that just finished for signs the model struggled.
+
+    Every sign is reported in `struggled`, but a retry one tier up is offered only when the run hit the step
+    limit: a question answered within the limit is treated as solved, however it got there.
+    """
     steps = [s for s in agent.memory.steps[_last_turn_start(agent):] if isinstance(s, ActionStep)]
     reasons = []
-    if any(isinstance(s.error, AgentMaxStepsError) for s in steps):
+    hit_step_limit = any(isinstance(s.error, AgentMaxStepsError) for s in steps)
+    if hit_step_limit:
         reasons.append("hit the step limit")
     elif len(steps) >= 6:
         reasons.append(f"needed {len(steps)} steps")
@@ -160,7 +166,7 @@ def assess_turn(agent, answer: str, route: Route, router: ModelRouter) -> Assess
     stripped = (answer or "").strip().lower().replace("’", "'")  # models often write ’ for '
     if not stripped or re.search(r"\b(i (can't|cannot|couldn't|could not|am unable|was unable)|unable to)\b", stripped):
         reasons.append("no clear answer")
-    return Assessment(struggled=reasons, can_escalate=bool(reasons) and router.next_tier(route.tier) is not None)
+    return Assessment(struggled=reasons, can_escalate=hit_step_limit and router.next_tier(route.tier) is not None)
 
 
 def build_router(agent_config: dict) -> ModelRouter | None:
