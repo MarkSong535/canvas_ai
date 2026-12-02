@@ -4,7 +4,10 @@ Canvas Student Agent configuration.
 Defines an agent tailored for student access to Canvas LMS with the complete Canvas API toolset available to student accounts.
 """
 
+import os
 from typing import Optional
+
+from dotenv import load_dotenv
 
 from src.tools.canvas_tools import (
     CanvasListCourses,
@@ -36,6 +39,29 @@ from src.tools.canvas_tools import (
 )
 from src.tools.latex_tools import CheckLatex
 from src.canvas_account import CanvasAccount
+from src.models.models import OPENAI_MODELS
+
+load_dotenv()
+
+ALLOWED_MODELS = [m["model_id"] for m in OPENAI_MODELS]
+
+# Which model answers each tier is the operator's choice, set in .env. Nothing picks a model on its own:
+# a missing or unknown value stops startup.
+MODEL_ENV = {
+    "simple": "CANVAS_MODEL_SIMPLE",
+    "standard": "CANVAS_MODEL_STANDARD",
+    "hard": "CANVAS_MODEL_HARD",
+    "router": "CANVAS_MODEL_ROUTER",  # classifies each question into a tier
+}
+
+
+def model_from_env(role: str) -> str:
+    name = MODEL_ENV[role]
+    value = os.getenv(name, "").strip()
+    if value not in ALLOWED_MODELS:
+        raise RuntimeError(f"{name} must be set in .env to one of: {', '.join(ALLOWED_MODELS)} "
+                           f"(got {value!r}).")
+    return value
 
 
 def build_tools(account: Optional[CanvasAccount] = None) -> list:
@@ -80,15 +106,15 @@ canvas_student_agent_config = dict(
     type="general_agent",
     name="canvas_student_agent",
     description="Canvas LMS study assistant that helps manage courses, assignments, discussions, and more",
-    model_id="gpt-6-luna",  # Must be one of the models registered in src/models/models.py (all <= $5 / 1M tokens)
+    model_id=model_from_env("standard"),  # Starting model; each question is then routed to its tier's model
     max_steps=15,
     stream_outputs=True,     # Stream model output so the CLI / web UI can render the answer as it is generated
     max_history_turns=10,    # Multi-turn memory: earlier exchanges kept in context per conversation
     # Each question is routed once, before the agent starts, to a tier by difficulty (src/agent/routing.py).
     # If a run hits max_steps, the user is offered a retry one tier up; nothing escalates on its own.
     routing=dict(
-        tiers={"simple": "gpt-5-nano", "standard": "gpt-6-luna", "hard": "gpt-5.4-mini"},
-        classifier_model_id="gpt-5-nano",
+        tiers={tier: model_from_env(tier) for tier in ("simple", "standard", "hard")},
+        classifier_model_id=model_from_env("router"),
     ),
     template_path="src/agent/general_agent/prompts/general_agent.yaml",  # Prompt template path
     

@@ -11,30 +11,17 @@ from src.utils import Singleton
 PLACEHOLDER = "PLACEHOLDER"
 
 # Price cap (USD per 1M tokens): neither the input nor the output price may exceed it
-MAX_PRICE_PER_1M_TOKENS = 5.0
+MAX_PRICE_PER_1M_TOKENS = 15.0
 
-# OpenAI standard-tier prices
+# The only models this project may use (OpenAI standard-tier prices, USD per 1M tokens). With data sharing on,
+# gpt-5.4-mini and gpt-5.4-nano share a 2.5M-token free daily pool and gpt-5.4 a 250K one.
 OPENAI_MODELS = [
-    {"model_id": "gpt-6-luna", "aliases": ["gpt-6-luna", "openai-gpt-6-luna"],
-     "input_price": 0.10, "output_price": 0.50, "kwargs": {"reasoning_effort": "none"}},
-    {"model_id": "gpt-5.6-luna", "aliases": ["gpt-5.6-luna", "openai-gpt-5.6-luna"],
-     "input_price": 0.20, "output_price": 1.20},
     {"model_id": "gpt-5.4-mini", "aliases": ["gpt-5.4-mini", "openai-gpt-5.4-mini"],
      "input_price": 0.75, "output_price": 4.50},
     {"model_id": "gpt-5.4-nano", "aliases": ["gpt-5.4-nano", "openai-gpt-5.4-nano"],
      "input_price": 0.20, "output_price": 1.25},
-    {"model_id": "gpt-5-mini", "aliases": ["gpt-5-mini", "openai-gpt-5-mini"],
-     "input_price": 0.25, "output_price": 2.00},
-    {"model_id": "gpt-5-nano", "aliases": ["gpt-5-nano", "openai-gpt-5-nano"],
-     "input_price": 0.05, "output_price": 0.40},
-    {"model_id": "gpt-4.1-mini", "aliases": ["gpt-4.1-mini", "openai-gpt-4.1-mini"],
-     "input_price": 0.40, "output_price": 1.60},
-    {"model_id": "gpt-4.1-nano", "aliases": ["gpt-4.1-nano", "openai-gpt-4.1-nano"],
-     "input_price": 0.10, "output_price": 0.40},
-    {"model_id": "gpt-4o-mini", "aliases": ["gpt-4o-mini", "openai-gpt-4o-mini"],
-     "input_price": 0.15, "output_price": 0.60},
-    {"model_id": "o4-mini", "aliases": ["o4-mini", "openai-o4-mini"],
-     "input_price": 1.10, "output_price": 4.40},
+    {"model_id": "gpt-5.4", "aliases": ["gpt-5.4", "openai-gpt-5.4"],
+     "input_price": 2.50, "output_price": 15.00},
 ]
 
 

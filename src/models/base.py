@@ -358,7 +358,7 @@ def supports_stop_parameter(model_id: str) -> bool:
     Not supported with reasoning models: the o-series and every gpt-5.x / gpt-6.x variant.
 
     Args:
-        model_id (`str`): Model identifier (e.g. "openai/o4-mini", "gpt-5-mini", "gpt-6-luna")
+        model_id (`str`): Model identifier (e.g. "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano")
 
     Returns:
         bool: True if the model supports the stop parameter, False otherwise

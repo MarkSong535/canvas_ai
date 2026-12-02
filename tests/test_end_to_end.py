@@ -9,6 +9,8 @@ import asyncio
 import json
 import os
 import sys
+
+import pytest
 from types import SimpleNamespace as NS
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -103,7 +105,7 @@ def make_agent(script, tool=None):
     from configs.canvas_agent_config import agent_config
 
     completions = FakeCompletions(script)
-    model = OpenAIServerModel(model_id="gpt-6-luna", api_key="sk-test",
+    model = OpenAIServerModel(model_id="gpt-5.4-mini", api_key="sk-test",
                               http_client=NS(chat=NS(completions=completions)), reasoning_effort="none")
     agent = AGENT.build(dict(
         type="general_agent", config=agent_config, model=model, tools=[tool or EchoCourses()],
@@ -123,12 +125,12 @@ def test_model_table_respects_price_cap():
     assert all(max(m["input_price"], m["output_price"]) <= MAX_PRICE_PER_1M_TOKENS for m in OPENAI_MODELS)
     model_manager.init_models()
     registered = set(model_manager.list_models())
-    assert "gpt-6-luna" in registered
-    assert "gpt-4o" not in registered and "gpt-5" not in registered
+    # The project may only use these three models
+    assert {model_manager.registed_models[m].model_id for m in registered} == {"gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.4"}
 
 
 def test_stop_parameter_dropped_for_reasoning_models():
-    for model_id in ["gpt-6-luna", "gpt-5.4-mini", "gpt-5-mini", "o4-mini"]:
+    for model_id in ["gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.4"]:
         assert not supports_stop_parameter(model_id), model_id
     assert supports_stop_parameter("gpt-4.1-mini")
 
@@ -290,3 +292,16 @@ if __name__ == "__main__":
             print(f"FAIL {name}: {type(exc).__name__}: {exc}")
     print(f"\n{len(tests) - failed}/{len(tests)} passed")
     sys.exit(1 if failed else 0)
+
+
+def test_tier_models_come_only_from_env(monkeypatch):
+    from configs.canvas_agent_config import model_from_env
+    monkeypatch.setenv("CANVAS_MODEL_HARD", "gpt-5.4")
+    assert model_from_env("hard") == "gpt-5.4"
+    for bad in ("", "o3", "o3-mini", "gpt-6-luna"):
+        monkeypatch.setenv("CANVAS_MODEL_HARD", bad)
+        with pytest.raises(RuntimeError, match="CANVAS_MODEL_HARD"):
+            model_from_env("hard")
+    monkeypatch.delenv("CANVAS_MODEL_HARD")
+    with pytest.raises(RuntimeError, match="CANVAS_MODEL_HARD"):
+        model_from_env("hard")

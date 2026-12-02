@@ -39,7 +39,7 @@ def make_router(classifier_word="standard"):
     for tier in ("simple", "standard", "hard"):
         completions[tier] = FakeCompletions([])
         model_manager.registed_models[f"fake-{tier}"] = OpenAIServerModel(
-            model_id="gpt-6-luna", api_key="sk-test", http_client=NS(chat=NS(completions=completions[tier])))
+            model_id="gpt-5.4-mini", api_key="sk-test", http_client=NS(chat=NS(completions=completions[tier])))
     classifier = FakeClassifier(classifier_word)
     model_manager.registed_models["fake-classifier"] = classifier
     router = ModelRouter({t: f"fake-{t}" for t in completions}, "fake-classifier")

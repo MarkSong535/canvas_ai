@@ -46,7 +46,7 @@ canvas_ai/
 
 - Python 3.11+
 - A Canvas LMS account with student-level API access
-- An OpenAI API key (defaults to `gpt-6-luna`; see [Models](#models))
+- An OpenAI API key, and a model for each tier in `.env` (see [Models](#models))
 - Optional: Assistants v2 Vector Store access if you plan to upload files
 
 ---
@@ -129,7 +129,18 @@ Commands available inside the CLI: `help`, `new` (start a fresh conversation), `
 
 ## Models
 
-Models are registered in `src/models/models.py`. Only models whose input **and** output price are at most $5 per 1M tokens are allowed; registration skips anything above `MAX_PRICE_PER_1M_TOKENS`. The current set is `gpt-6-luna` (default), `gpt-5.6-luna`, `gpt-5.4-mini`, `gpt-5.4-nano`, `gpt-5-mini`, `gpt-5-nano`, `gpt-4.1-mini`, `gpt-4.1-nano`, `gpt-4o-mini` and `o4-mini`. Pick one with `model_id` in `configs/canvas_agent_config.py`.
+The project may only use `gpt-5.4-nano`, `gpt-5.4-mini` and `gpt-5.4` (registered in `src/models/models.py`; nothing else registers, and the price cap is $15 per 1M tokens). Each question is routed to a tier (simple, standard or hard), but which model answers each tier is set by you in `.env`; there are no defaults, and startup stops if one is missing or not one of the three:
+
+```bash
+CANVAS_MODEL_SIMPLE=gpt-5.4-nano    # single lookups
+CANVAS_MODEL_STANDARD=gpt-5.4-mini  # explanations, a few lookups combined
+CANVAS_MODEL_HARD=gpt-5.4           # derivations, calculations, multi-step reasoning
+CANVAS_MODEL_ROUTER=gpt-5.4-nano    # sorts each question into a tier
+```
+
+With OpenAI data sharing on, gpt-5.4-nano and gpt-5.4-mini share 2.5M free tokens a day and gpt-5.4 gets 250K; a question takes roughly 25-100K tokens, since every step resends the prompt, tools and results. Usage past that is billed.
+
+Why this arrangement: `gpt-5.4` is reserved for the hardest tier. In the 2026-11-30 eval (the real agent on the demo sandbox, 10 questions graded against answers computed from the captured data), nano and mini tied at 8/10 (nano: simple 2/3, standard 2/3, hard 4/4; mini: 3/3, 1/3, 4/4) and nano used about half the tokens (~47K vs ~98K a question), so the cheaper nano takes simple questions and routing and mini takes standard, keeping each retry a step up (nano, then mini, then gpt-5.4). `o3-mini` and `o4-mini` are deprecated and return 404.
 
 ---
 

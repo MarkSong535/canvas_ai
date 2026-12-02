@@ -142,7 +142,7 @@ class ContextEchoModel:
 def agent_for(account, model_steps):
     """A real agent with the real Canvas tool bound to `account`, driven by the context-echo model."""
     completions = ContextEchoModel(model_steps[account.key])
-    model = OpenAIServerModel(model_id="gpt-6-luna", api_key="sk-test",
+    model = OpenAIServerModel(model_id="gpt-5.4-mini", api_key="sk-test",
                               http_client=NS(chat=NS(completions=completions)), reasoning_effort="none")
     agent = AGENT.build(dict(
         type="general_agent", config=agent_config, model=model, tools=[CanvasListCourses(account)],

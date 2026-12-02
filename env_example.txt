@@ -2,6 +2,13 @@ LLM_PROVIDER=openai
 
 # Open AI Config
 OPENAI_API_KEY=your_openai_api_key_here
+# Model for each question tier, and for the router that sorts questions into tiers. Required; each must be
+# one of: gpt-5.4-mini, gpt-5.4, o3
+# one of: gpt-5.4-nano, gpt-5.4-mini, gpt-5.4 (see README, Models).
+CANVAS_MODEL_SIMPLE=gpt-5.4-nano
+CANVAS_MODEL_STANDARD=gpt-5.4-mini
+CANVAS_MODEL_HARD=gpt-5.4
+CANVAS_MODEL_ROUTER=gpt-5.4-nano
 
 # Log Config
 
