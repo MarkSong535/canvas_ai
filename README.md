@@ -103,6 +103,20 @@ Recommended extras (optional but useful during development):
 pip install black ruff
 ```
 
+## C++ backend
+
+The native C++20 version mirrors the Python entry points in [`cpp/`](cpp/README.md). It uses the same `.env` settings, Canvas snapshot format, and React WebSocket protocol. The C++ build and runtime require no Python packages.
+
+Install the C++ dependencies, then build and test from the repository root. [C++ build requirements](cpp/README.md#build)
+
+```bash
+cmake -S cpp -B build/cpp -DCMAKE_BUILD_TYPE=Release
+cmake --build build/cpp --parallel
+ctest --test-dir build/cpp --output-on-failure
+```
+
+Run `build/cpp/canvas_chat`, `build/cpp/file_index_downloader`, `build/cpp/ws_server`, or `build/cpp/canvas_sandbox status` from the repository root.
+
 ---
 
 ## Running the CLI Chat
